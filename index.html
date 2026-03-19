@@ -1,0 +1,1419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Piston Leap - Free HTML5 Game</title>
+<meta name="description" content="Play Piston Leap - Tap to fire steam-powered pistons that launch your gear-bot across widening industrial chasms.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta property="og:title" content="Piston Leap">
+<meta property="og:description" content="Tap to fire steam pistons and launch your gear-bot up the industrial chimney!">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/piston-leap/">
+<meta property="og:image" content="https://balinti.github.io/piston-leap/preview.png">
+<meta name="theme-color" content="#1a0a00">
+<meta name="twitter:card" content="summary_large_image">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0d0d0d;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    overflow: hidden;
+    font-family: 'Courier New', monospace;
+    touch-action: none;
+  }
+  #wrap {
+    position: relative;
+    width: 100%;
+    max-width: 420px;
+    height: 100vh;
+    max-height: 750px;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+(function(){
+'use strict';
+
+// ─── CANVAS SETUP ───────────────────────────────────────────────────────────
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize() {
+  const rect = wrap.getBoundingClientRect();
+  W = rect.width;
+  H = rect.height;
+  DPR = window.devicePixelRatio || 1;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─── STATE ────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score = 0;
+let bestScore = parseInt(localStorage.getItem('pb_best') || '0');
+let dailyBest = 0;
+let todayKey = new Date().toDateString();
+{
+  const dk = localStorage.getItem('pb_daily_key');
+  if (dk === todayKey) {
+    dailyBest = parseInt(localStorage.getItem('pb_daily_best') || '0');
+  }
+}
+
+// ─── CHALLENGE PARAM ─────────────────────────────────────────────────────
+const urlParams = new URLSearchParams(location.search);
+const challengeTarget = parseInt(urlParams.get('target') || '0');
+
+// ─── GAME CONSTANTS ───────────────────────────────────────────────────────
+const CHIMNEY_W = 220;   // fixed chimney width
+const BOT_R = 14;
+const PISTON_W = 60;
+const PISTON_H = 22;
+const SCROLL_SPEED_BASE = 0.5;
+
+// ─── GAME VARIABLES ───────────────────────────────────────────────────────
+let bot = {};
+let pistons = [];
+let particles = [];
+let shards = [];
+let steamVents = [];
+let pistonIndex = 0;       // how many pistons launched
+let combo = 0;
+let perfectStreak = 0;
+let bestStreak = 0;
+let comboHistory = [];     // last 10: 'perfect'|'ok'|'miss'
+let multiplier = 1;
+let scrollY = 0;           // how far we've scrolled up (score)
+let scrollSpeed = SCROLL_SPEED_BASE;
+let chimneyHue = 210;      // shifts warm with combo
+let shakeMag = 0;
+let shakeDec = 0;
+let flashAlpha = 0;
+let flashColor = '#fff';
+let microZoom = 1;
+let microZoomTarget = 1;
+let bgRivetOffset = 0;
+let activePiston = null;   // piston currently holding bot
+let gaugeAngle = 0;        // current gauge fill 0–1
+let gaugeFilling = false;
+let gaugeSpeed = 1/1800;   // gauge fills in 1800ms base (1 per ms)
+let lastTime = 0;
+let freeOvershoot = 1;     // one free overshoot per run
+let phase = 1;
+let phaseLabel = '';
+let botVx = 0, botVy = 0;
+let botInFlight = false;
+let nextPistonSide = 1;    // 1=right wall, -1=left wall
+let crackCounter = 0;
+let lockedPiston = false;
+let lockTimer = 0;
+let pressureSpikeActive = false;
+let pressureSpikeTimer = 0;
+
+// ─── HELPERS ──────────────────────────────────────────────────────────────
+function lerp(a, b, t) { return a + (b-a)*t; }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function rand(lo, hi) { return lo + Math.random()*(hi-lo); }
+
+function getMultiplier() {
+  if (perfectStreak >= 15) return 8;
+  if (perfectStreak >= 10) return 5;
+  if (perfectStreak >= 6)  return 3;
+  if (perfectStreak >= 3)  return 2;
+  return 1;
+}
+
+function getPhase(idx) {
+  if (idx < 11) return 1;
+  if (idx < 26) return 2;
+  if (idx < 46) return 3;
+  return 4;
+}
+
+function getPhaseLabel(p) {
+  const labels = ['','Learn the Window','Shrinking Target','Angle Shots','Pressure Hell'];
+  return labels[p] || '';
+}
+
+function getSweetSpotWidth() {
+  if (phase === 1) return 0.40;
+  if (phase === 2) return 0.25;
+  if (phase === 3) return 0.20;
+  return 0.15;
+}
+
+function getGaugeSpeed() {
+  // ms to fill from 0 to 1 (red zone)
+  let ms = 1800;
+  if (phase === 2) ms = 1500;
+  if (phase === 3) ms = 1200;
+  if (phase === 4) ms = 900 + rand(-200, 200);
+  return 1 / ms;
+}
+
+function chimneyLeft() { return W/2 - CHIMNEY_W/2; }
+function chimneyRight() { return W/2 + CHIMNEY_W/2; }
+
+// ─── PARTICLES ────────────────────────────────────────────────────────────
+function spawnParticle(x, y, vx, vy, life, size, color, grav) {
+  particles.push({ x, y, vx, vy, life, maxLife: life, size, color, grav: grav||0 });
+}
+
+function spawnGearBurst(x, y, count) {
+  for (let i = 0; i < count; i++) {
+    const a = (i/count)*Math.PI*2;
+    const spd = rand(2, 5);
+    spawnParticle(x, y, Math.cos(a)*spd, Math.sin(a)*spd, rand(400,700), rand(4,8),
+      `hsl(${rand(30,60)},100%,60%)`, 0.05);
+  }
+}
+
+function spawnSteamPuff(x, y, dir, count) {
+  for (let i = 0; i < count; i++) {
+    const a = dir + rand(-0.5, 0.5);
+    const spd = rand(1, 4);
+    spawnParticle(x, y, Math.cos(a)*spd, Math.sin(a)*spd, rand(300,600), rand(5,12),
+      `hsla(200,60%,80%,0.6)`, -0.02);
+  }
+}
+
+function spawnCometTail(x, y) {
+  spawnParticle(x, y, rand(-0.5,0.5), rand(0.5,1.5), rand(150,300), rand(3,6),
+    `hsl(35,100%,65%)`, 0.02);
+}
+
+function spawnBlowout(x, y) {
+  for (let i = 0; i < 30; i++) {
+    const a = rand(0, Math.PI*2);
+    const spd = rand(1, 6);
+    spawnParticle(x, y, Math.cos(a)*spd, Math.sin(a)*spd, rand(400,900), rand(3,8),
+      `hsl(${rand(0,30)},100%,${rand(50,80)}%)`, 0.08);
+  }
+}
+
+// ─── SHARDS ───────────────────────────────────────────────────────────────
+function spawnShards(x, y) {
+  for (let i = 0; i < 6; i++) {
+    const a = (i/6)*Math.PI*2 + rand(-0.3,0.3);
+    const spd = rand(2, 6);
+    shards.push({
+      x, y,
+      vx: Math.cos(a)*spd,
+      vy: Math.sin(a)*spd,
+      rot: rand(0, Math.PI*2),
+      rotV: rand(-0.15, 0.15),
+      life: 600,
+      maxLife: 600,
+      size: rand(8, 16)
+    });
+  }
+}
+
+// ─── PISTON CREATION ──────────────────────────────────────────────────────
+function createPiston(side, yPos, angle, locked) {
+  // side: 1=right, -1=left
+  const x = side === 1 ? chimneyRight() : chimneyLeft();
+  return {
+    side, // 1 or -1
+    x,
+    y: yPos,
+    angle: angle || 0, // degrees, +up/-down
+    extended: false,
+    locked: locked || false,
+    lockOpen: false,
+    lockTimer: 0,
+    housing: true,
+    cracked: false,
+    hissTimer: rand(0, 200), // visual steam hiss
+    catchZone: 40   // pixels radius for bot to be caught
+  };
+}
+
+function getPhaseAngle() {
+  if (phase < 3) return 0;
+  return rand(-20, 20);
+}
+
+function getPhaseAngleDeg(p) {
+  if (p < 3) return 0;
+  const maxA = p === 3 ? 20 : 25;
+  return (Math.random() < 0.5 ? 1 : -1) * rand(5, maxA);
+}
+
+function initPistons() {
+  pistons = [];
+  // Create first 6 pistons ahead of time
+  for (let i = 0; i < 6; i++) {
+    const side = (i % 2 === 0) ? 1 : -1; // start right
+    const yPos = H - 100 - i * 130;
+    pistons.push(createPiston(side, yPos, 0, false));
+  }
+}
+
+function ensurePistons() {
+  // Keep at least 5 pistons above current scroll
+  const topVisible = scrollY - H;
+  while (pistons.length < 2 || pistons[pistons.length-1].y > topVisible - 200) {
+    const last = pistons[pistons.length-1];
+    const side = last ? -last.side : 1;
+    const idx = pistonIndex + pistons.length;
+    const p = getPhase(idx);
+    const ySpacing = 120 + Math.min(idx * 2, 60); // spacing grows slightly
+    const yPos = last ? last.y - ySpacing : H - 100;
+    const angle = getPhaseAngleDeg(p);
+    const locked = p >= 3 && Math.random() < 0.15;
+    pistons.push(createPiston(side, yPos, angle, locked));
+  }
+}
+
+// ─── INIT GAME ────────────────────────────────────────────────────────────
+function initGame() {
+  score = 0;
+  pistonIndex = 0;
+  combo = 0;
+  perfectStreak = 0;
+  bestStreak = 0;
+  comboHistory = [];
+  multiplier = 1;
+  scrollY = 0;
+  scrollSpeed = SCROLL_SPEED_BASE;
+  chimneyHue = 210;
+  shakeMag = 0;
+  flashAlpha = 0;
+  microZoom = 1;
+  microZoomTarget = 1;
+  bgRivetOffset = 0;
+  particles = [];
+  shards = [];
+  steamVents = [];
+  freeOvershoot = 1;
+  phase = 1;
+  crackCounter = 0;
+  gaugeFilling = false;
+  gaugeAngle = 0;
+  botInFlight = false;
+  pressureSpikeActive = false;
+  lockedPiston = false;
+  lockTimer = 0;
+
+  initPistons();
+  ensurePistons();
+
+  // Place bot on first piston
+  const first = pistons[0];
+  bot = {
+    x: W/2,
+    y: first.y,
+    vx: 0,
+    vy: 0,
+    rot: 0,
+    rotV: 0,
+    dead: false,
+    onPiston: first,
+    tailX: [],
+    tailY: []
+  };
+  activePiston = first;
+  first.extended = true;
+
+  // Start gauge immediately
+  gaugeFilling = true;
+  gaugeAngle = 0;
+  gaugeSpeed = getGaugeSpeed();
+}
+
+// ─── FIRE PISTON ──────────────────────────────────────────────────────────
+function firePiston() {
+  if (!gaugeFilling || !activePiston) return;
+  if (lockedPiston) return; // can't fire while locked
+
+  const g = gaugeAngle; // 0–1
+  const sw = getSweetSpotWidth();
+  // Sweet-spot: 0.3 to 0.3+sw
+  const sweetLo = 0.30;
+  const sweetHi = sweetLo + sw;
+  const okLo = 0.15;
+  const okHi = 0.85;
+
+  let result = 'miss'; // blowout
+  if (g >= sweetLo && g <= sweetHi) result = 'perfect';
+  else if (g >= okLo && g <= okHi) result = 'ok';
+
+  // Record history
+  comboHistory.push(result);
+  if (comboHistory.length > 10) comboHistory.shift();
+
+  gaugeFilling = false;
+
+  if (result === 'miss') {
+    triggerBlowout();
+    return;
+  }
+
+  // Launch bot
+  launchBot(result);
+}
+
+function launchBot(result) {
+  const p = activePiston;
+  if (!p) return;
+
+  const targetPiston = findNextPiston();
+  if (!targetPiston) return;
+
+  // Calculate arc trajectory to next piston
+  const tx = targetPiston.x + (targetPiston.side === 1 ? -PISTON_W : PISTON_W);
+  const ty = targetPiston.y;
+  const dx = tx - bot.x;
+  const dy = ty - bot.y;
+  const dist = Math.sqrt(dx*dx + dy*dy);
+
+  // Adjust speed based on result
+  const speed = result === 'perfect' ? 6 : 4.5;
+  const angle = Math.atan2(dy, dx);
+  // Add piston angle offset (degrees)
+  const pistonAngleRad = (p.angle * Math.PI) / 180;
+  botVx = Math.cos(angle + pistonAngleRad * 0.3) * speed;
+  botVy = Math.sin(angle + pistonAngleRad * 0.3) * speed;
+
+  botInFlight = true;
+  bot.onPiston = null;
+
+  if (result === 'perfect') {
+    perfectStreak++;
+    if (perfectStreak > bestStreak) bestStreak = perfectStreak;
+    spawnGearBurst(bot.x, bot.y, 12);
+    spawnSteamPuff(p.x, p.y, p.side === 1 ? Math.PI : 0, 8);
+    microZoomTarget = 1.04;
+    setTimeout(() => { microZoomTarget = 1.0; }, 80);
+  } else {
+    // OK launch breaks streak
+    if (perfectStreak > 0) perfectStreak = 0;
+    spawnSteamPuff(p.x, p.y, p.side === 1 ? Math.PI : 0, 4);
+  }
+
+  multiplier = getMultiplier();
+  score += multiplier;
+  pistonIndex++;
+  phase = getPhase(pistonIndex);
+  scrollSpeed = SCROLL_SPEED_BASE + pistonIndex * 0.015;
+
+  activePiston = targetPiston;
+  bot.targetPiston = targetPiston;
+}
+
+function findNextPiston() {
+  // Find first piston in list that's not the current one
+  for (let i = 0; i < pistons.length; i++) {
+    if (pistons[i] !== activePiston) return pistons[i];
+  }
+  return null;
+}
+
+function triggerBlowout() {
+  spawnBlowout(bot.x, bot.y);
+  spawnShards(activePiston ? activePiston.x : bot.x, activePiston ? activePiston.y : bot.y);
+  spawnSteamPuff(bot.x, bot.y, 0, 20);
+  spawnSteamPuff(bot.x, bot.y, Math.PI, 20);
+
+  shakeMag = 4;
+  shakeDec = 0.85;
+  flashAlpha = 1;
+  flashColor = '#fff';
+
+  bot.vx = rand(-3, 3);
+  bot.vy = rand(-2, 2);
+  bot.rotV = rand(-0.2, 0.2);
+  bot.dead = true;
+  botInFlight = true;
+
+  setTimeout(() => {
+    flashColor = '#8b0000';
+    setTimeout(() => {
+      flashAlpha = 0;
+      endGame();
+    }, 400);
+  }, 50);
+}
+
+function endGame() {
+  state = 'gameover';
+  if (score > bestScore) {
+    bestScore = score;
+    localStorage.setItem('pb_best', bestScore);
+  }
+  if (score > dailyBest) {
+    dailyBest = score;
+    localStorage.setItem('pb_daily_best', dailyBest);
+    localStorage.setItem('pb_daily_key', todayKey);
+  }
+}
+
+// ─── UPDATE ───────────────────────────────────────────────────────────────
+function update(dt) {
+  if (state !== 'playing') return;
+
+  // Scroll chimney upward
+  scrollY += scrollSpeed * dt * 0.05;
+  bgRivetOffset = (bgRivetOffset + scrollSpeed * dt * 0.05) % 80;
+
+  // Micro zoom lerp
+  microZoom = lerp(microZoom, microZoomTarget, 0.2);
+  if (Math.abs(microZoom - microZoomTarget) < 0.001) microZoom = microZoomTarget;
+
+  // Screen shake decay
+  if (shakeMag > 0.1) shakeMag *= shakeDec;
+  else shakeMag = 0;
+
+  // Flash decay
+  if (flashAlpha > 0.01) flashAlpha *= 0.9;
+  else flashAlpha = 0;
+
+  // Chimney hue shifts warm with combo
+  const targetHue = 210 - clamp(perfectStreak * 5, 0, 180);
+  chimneyHue = lerp(chimneyHue, targetHue, 0.02);
+
+  // Update gauge
+  if (gaugeFilling && !bot.dead) {
+    // Handle lock delay
+    if (lockedPiston) {
+      lockTimer -= dt;
+      if (lockTimer <= 0) {
+        lockedPiston = false;
+        gaugeAngle = 0;
+      }
+    } else {
+      // Pressure spike logic
+      if (pressureSpikeActive) {
+        pressureSpikeTimer -= dt;
+        if (pressureSpikeTimer <= 0) pressureSpikeActive = false;
+      }
+
+      // Check for phase 2+ steam vent spikes
+      if (phase >= 2 && !pressureSpikeActive) {
+        // Every 5th piston, mid-gauge spike
+        if (pistonIndex % 5 === 0 && gaugeAngle > 0.4 && gaugeAngle < 0.45) {
+          pressureSpikeActive = true;
+          pressureSpikeTimer = 300;
+        }
+      }
+
+      const spikeExtra = pressureSpikeActive ? 0.002 : 0;
+      gaugeAngle += (gaugeSpeed + spikeExtra) * dt;
+
+      if (gaugeAngle >= 1.0) {
+        // Auto-fire = blowout
+        gaugeAngle = 1.0;
+        gaugeFilling = false;
+        triggerBlowout();
+      }
+    }
+  }
+
+  // Bot physics when in flight
+  if (botInFlight) {
+    bot.x += botVx;
+    bot.y += botVy;
+    bot.rot += bot.rotV || 0.1;
+    botVy += 0.15; // gravity
+
+    // Spawn comet tail on perfect
+    if (!bot.dead && perfectStreak > 0 && Math.random() < 0.4) {
+      spawnCometTail(bot.x, bot.y);
+    }
+
+    if (!bot.dead && bot.targetPiston) {
+      const tp = bot.targetPiston;
+      const catchX = tp.x + (tp.side === 1 ? -PISTON_W/2 : PISTON_W/2);
+      const catchY = tp.y;
+      const d = Math.sqrt((bot.x-catchX)**2 + (bot.y-catchY)**2);
+
+      if (d < tp.catchZone + 10) {
+        // Caught by piston
+        bot.x = catchX;
+        bot.y = catchY;
+        botVx = 0;
+        botVy = 0;
+        botInFlight = false;
+        bot.rot = 0;
+        bot.rotV = 0;
+        bot.onPiston = tp;
+
+        // Remove passed pistons
+        while (pistons.length > 0 && pistons[0] !== tp) pistons.shift();
+        activePiston = tp;
+
+        // Check locked
+        const thisPhase = getPhase(pistonIndex);
+        lockedPiston = thisPhase >= 3 && Math.random() < 0.15;
+        if (lockedPiston) lockTimer = 500;
+
+        // Start new gauge
+        gaugeAngle = 0;
+        gaugeFilling = true;
+        gaugeSpeed = getGaugeSpeed();
+
+        // Ensure more pistons
+        ensurePistons();
+      }
+    }
+
+    // Bot falls off screen (miss with overshoot)
+    if (!bot.dead && (bot.y > H + 100 || bot.x < 0 || bot.x > W)) {
+      if (freeOvershoot > 0 && !bot.dead) {
+        freeOvershoot--;
+        // Snap back to closest piston
+        const tp = findNextPiston();
+        if (tp) {
+          bot.x = tp.x + (tp.side === 1 ? -PISTON_W/2 : PISTON_W/2);
+          bot.y = tp.y;
+          botVx = 0;
+          botVy = 0;
+          botInFlight = false;
+          bot.rot = 0;
+          bot.onPiston = tp;
+          while (pistons.length > 0 && pistons[0] !== tp) pistons.shift();
+          activePiston = tp;
+          gaugeAngle = 0;
+          gaugeFilling = true;
+          gaugeSpeed = getGaugeSpeed();
+          crackCounter++;
+          ensurePistons();
+        }
+      } else if (!bot.dead) {
+        bot.dead = true;
+        triggerBlowout();
+      }
+    }
+  }
+
+  // Scroll bot position
+  if (!botInFlight && activePiston) {
+    bot.y = activePiston.y;
+  }
+
+  // Update particles
+  for (let i = particles.length-1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += p.grav;
+    p.vx *= 0.98;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  // Update shards
+  for (let i = shards.length-1; i >= 0; i--) {
+    const s = shards[i];
+    s.x += s.vx;
+    s.y += s.vy;
+    s.vy += 0.15;
+    s.rot += s.rotV;
+    s.life -= dt;
+    if (s.life <= 0) shards.splice(i, 1);
+  }
+
+  // Scroll pistons with chimney
+  for (const p of pistons) {
+    p.y += scrollSpeed * dt * 0.05;
+  }
+
+  // Cull off-screen pistons from bottom
+  while (pistons.length > 1 && pistons[0] !== activePiston && pistons[0].y > H + 100) {
+    pistons.shift();
+  }
+}
+
+// ─── DRAW HELPERS ─────────────────────────────────────────────────────────
+function drawRoundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.lineTo(x+w-r, y);
+  ctx.arcTo(x+w, y, x+w, y+r, r);
+  ctx.lineTo(x+w, y+h-r);
+  ctx.arcTo(x+w, y+h, x+w-r, y+h, r);
+  ctx.lineTo(x+r, y+h);
+  ctx.arcTo(x, y+h, x, y+h-r, r);
+  ctx.lineTo(x, y+r);
+  ctx.arcTo(x, y, x+r, y, r);
+  ctx.closePath();
+}
+
+function drawGearShape(cx, cy, r, teeth, innerR) {
+  const toothLen = r - innerR;
+  const toothW = 0.25;
+  ctx.beginPath();
+  for (let i = 0; i < teeth; i++) {
+    const a0 = (i/teeth) * Math.PI*2;
+    const a1 = a0 + toothW;
+    const a2 = a0 + (1/teeth)*Math.PI*2 - toothW;
+    const a3 = a0 + (1/teeth)*Math.PI*2;
+    ctx.lineTo(Math.cos(a0)*innerR+cx, Math.sin(a0)*innerR+cy);
+    ctx.lineTo(Math.cos(a1)*r+cx, Math.sin(a1)*r+cy);
+    ctx.lineTo(Math.cos(a2)*r+cx, Math.sin(a2)*r+cy);
+    ctx.lineTo(Math.cos(a3)*innerR+cx, Math.sin(a3)*innerR+cy);
+  }
+  ctx.closePath();
+}
+
+// ─── DRAW ─────────────────────────────────────────────────────────────────
+function draw() {
+  const sx = shakeMag > 0 ? (Math.random()-0.5)*shakeMag*2 : 0;
+  const sy = shakeMag > 0 ? (Math.random()-0.5)*shakeMag*2 : 0;
+
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.scale(microZoom, microZoom);
+  ctx.translate(W*(1-microZoom)/2, H*(1-microZoom)/2);
+
+  // Background
+  const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+  bgGrad.addColorStop(0, `hsl(${chimneyHue},30%,5%)`);
+  bgGrad.addColorStop(1, `hsl(${chimneyHue+20},20%,8%)`);
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Chimney walls
+  drawChimney();
+
+  // Parallax rivets
+  drawRivets();
+
+  // Steam vents ambient
+  drawAmbientSteam();
+
+  // Pistons
+  for (const p of pistons) {
+    drawPiston(p);
+  }
+
+  // Particles
+  drawParticles();
+
+  // Shards
+  drawShards();
+
+  // Bot
+  drawBot();
+
+  // HUD
+  ctx.restore();
+  drawHUD();
+
+  // Gauge overlay (drawn on top of everything, no shake)
+  if (state === 'playing' && gaugeFilling && !bot.dead) {
+    drawGauge();
+  }
+
+  // Flash overlay
+  if (flashAlpha > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = flashAlpha;
+    ctx.fillStyle = flashColor;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+}
+
+function drawChimney() {
+  const cl = chimneyLeft();
+  const cr = chimneyRight();
+
+  // Left wall
+  const wallGrad = ctx.createLinearGradient(0, 0, cl, 0);
+  wallGrad.addColorStop(0, `hsl(${chimneyHue},15%,6%)`);
+  wallGrad.addColorStop(0.7, `hsl(${chimneyHue},25%,14%)`);
+  wallGrad.addColorStop(1, `hsl(${chimneyHue},20%,10%)`);
+  ctx.fillStyle = wallGrad;
+  ctx.fillRect(0, 0, cl, H);
+
+  // Right wall
+  const wallGrad2 = ctx.createLinearGradient(cr, 0, W, 0);
+  wallGrad2.addColorStop(0, `hsl(${chimneyHue},20%,10%)`);
+  wallGrad2.addColorStop(0.3, `hsl(${chimneyHue},25%,14%)`);
+  wallGrad2.addColorStop(1, `hsl(${chimneyHue},15%,6%)`);
+  ctx.fillStyle = wallGrad2;
+  ctx.fillRect(cr, 0, W-cr, H);
+
+  // Wall edge glow
+  const edgeGlowL = ctx.createLinearGradient(cl-15, 0, cl+5, 0);
+  edgeGlowL.addColorStop(0, `hsla(${chimneyHue+40},60%,40%,0)`);
+  edgeGlowL.addColorStop(1, `hsla(${chimneyHue+40},60%,40%,0.3)`);
+  ctx.fillStyle = edgeGlowL;
+  ctx.fillRect(cl-15, 0, 20, H);
+
+  const edgeGlowR = ctx.createLinearGradient(cr-5, 0, cr+15, 0);
+  edgeGlowR.addColorStop(0, `hsla(${chimneyHue+40},60%,40%,0.3)`);
+  edgeGlowR.addColorStop(1, `hsla(${chimneyHue+40},60%,40%,0)`);
+  ctx.fillStyle = edgeGlowR;
+  ctx.fillRect(cr-5, 0, 20, H);
+
+  // Floor/ceiling indicators
+  ctx.strokeStyle = `hsl(${chimneyHue+40},50%,35%)`;
+  ctx.lineWidth = 2;
+  ctx.setLineDash([8, 6]);
+  ctx.beginPath();
+  ctx.moveTo(cl, 0); ctx.lineTo(cl, H);
+  ctx.moveTo(cr, 0); ctx.lineTo(cr, H);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawRivets() {
+  const cl = chimneyLeft();
+  const cr = chimneyRight();
+  const offset = bgRivetOffset % 80;
+  ctx.fillStyle = `hsla(${chimneyHue},30%,25%,0.5)`;
+  for (let y = -80 + offset; y < H + 80; y += 80) {
+    // Left wall rivets
+    ctx.beginPath(); ctx.arc(cl - 12, y, 3, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cl - 25, y + 40, 3, 0, Math.PI*2); ctx.fill();
+    // Right wall rivets
+    ctx.beginPath(); ctx.arc(cr + 12, y, 3, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cr + 25, y + 40, 3, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+function drawAmbientSteam() {
+  // Subtle ambient steam puffs at combo milestones
+  const puffs = Math.min(perfectStreak, 5);
+  if (puffs === 0) return;
+  ctx.save();
+  ctx.globalAlpha = 0.04 * puffs;
+  for (let y = bgRivetOffset % 60; y < H; y += 60) {
+    const cl = chimneyLeft();
+    const cr = chimneyRight();
+    const g1 = ctx.createRadialGradient(cl+5, y, 0, cl+5, y, 20);
+    g1.addColorStop(0, '#adf');
+    g1.addColorStop(1, 'transparent');
+    ctx.fillStyle = g1;
+    ctx.fillRect(cl, y-20, 40, 40);
+
+    const g2 = ctx.createRadialGradient(cr-5, y+30, 0, cr-5, y+30, 20);
+    g2.addColorStop(0, '#adf');
+    g2.addColorStop(1, 'transparent');
+    ctx.fillStyle = g2;
+    ctx.fillRect(cr-40, y+10, 40, 40);
+  }
+  ctx.restore();
+}
+
+function drawPiston(p) {
+  ctx.save();
+  ctx.translate(p.x, p.y);
+
+  const facing = p.side === 1 ? -1 : 1; // extends inward
+  const extAmt = p === activePiston ? 20 : 0;
+  const dir = facing;
+
+  // Housing (fixed to wall)
+  const hw = PISTON_W + 10;
+  const hh = PISTON_H + 8;
+  const hx = p.side === 1 ? -2 : -hw + 2;
+  const hy = -hh/2;
+
+  // Housing body
+  const hGrad = ctx.createLinearGradient(hx, hy, hx+hw, hy+hh);
+  hGrad.addColorStop(0, `hsl(${chimneyHue+10},25%,22%)`);
+  hGrad.addColorStop(0.5, `hsl(${chimneyHue+10},30%,30%)`);
+  hGrad.addColorStop(1, `hsl(${chimneyHue+10},20%,18%)`);
+  ctx.fillStyle = hGrad;
+  drawRoundRect(hx, hy, hw, hh, 4);
+  ctx.fill();
+  ctx.strokeStyle = `hsl(${chimneyHue+20},40%,35%)`;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Piston rod
+  const rodLen = PISTON_W + extAmt;
+  const rx = p.side === 1 ? -rodLen : 0;
+  ctx.fillStyle = `hsl(${chimneyHue+5},30%,45%)`;
+  ctx.fillRect(rx, -5, rodLen, 10);
+
+  // Piston head
+  const headX = p.side === 1 ? -rodLen - 15 : rodLen;
+  const headGrad = ctx.createLinearGradient(headX, -PISTON_H/2, headX+15, PISTON_H/2);
+  headGrad.addColorStop(0, `hsl(30,70%,55%)`);
+  headGrad.addColorStop(1, `hsl(25,60%,40%)`);
+  ctx.fillStyle = headGrad;
+  drawRoundRect(headX, -PISTON_H/2, 18, PISTON_H, 3);
+  ctx.fill();
+  ctx.strokeStyle = `hsl(35,80%,65%)`;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Steam hiss visual (small particles coming from housing)
+  if (p === activePiston && gaugeFilling) {
+    p.hissTimer = (p.hissTimer + 16) % 300;
+    if (p.hissTimer < 60) {
+      ctx.save();
+      ctx.globalAlpha = (1 - p.hissTimer/60) * 0.5;
+      ctx.fillStyle = '#aae8ff';
+      const hissX = p.side === 1 ? -5 : hw - 5;
+      ctx.beginPath();
+      ctx.arc(hissX, -5, 4 + p.hissTimer/10, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Locked gear icon
+  if (p.locked && !p.lockOpen) {
+    ctx.save();
+    ctx.translate(dir * 10, 0);
+    const lrot = (Date.now() / 200) % (Math.PI*2);
+    ctx.rotate(lrot);
+    ctx.strokeStyle = '#f90';
+    ctx.lineWidth = 2;
+    drawGearShape(0, 0, 9, 6, 6);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Cracked effect
+  if (p.cracked) {
+    ctx.strokeStyle = '#f44';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(hx + hw*0.3, hy);
+    ctx.lineTo(hx + hw*0.45, hy + hh*0.5);
+    ctx.lineTo(hx + hw*0.35, hy + hh);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawBot() {
+  if (!bot || bot.y === undefined) return;
+  ctx.save();
+  ctx.translate(bot.x, bot.y);
+  ctx.rotate(bot.rot);
+
+  // Gear body
+  const botGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, BOT_R);
+  const h = 30 + perfectStreak * 5;
+  botGrad.addColorStop(0, `hsl(${h},100%,75%)`);
+  botGrad.addColorStop(1, `hsl(${h},80%,45%)`);
+  ctx.fillStyle = botGrad;
+  drawGearShape(0, 0, BOT_R, 8, BOT_R - 5);
+  ctx.fill();
+  ctx.strokeStyle = `hsl(${h},100%,80%)`;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Inner circle
+  ctx.fillStyle = `hsl(${h+180},60%,15%)`;
+  ctx.beginPath();
+  ctx.arc(0, 0, BOT_R - 7, 0, Math.PI*2);
+  ctx.fill();
+
+  // Eye
+  ctx.fillStyle = `hsl(${h},100%,80%)`;
+  ctx.beginPath();
+  ctx.arc(0, -2, 4, 0, Math.PI*2);
+  ctx.fill();
+
+  // Crack counter indicator
+  if (crackCounter > 0) {
+    ctx.fillStyle = '#f44';
+    ctx.font = 'bold 9px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('!', 0, 12);
+  }
+
+  ctx.restore();
+}
+
+function drawGauge() {
+  // Draw pressure gauge arc around bot
+  const bx = bot.x;
+  const by = bot.y;
+  const r = BOT_R + 22;
+  const startA = Math.PI * 0.7;
+  const endA = Math.PI * 2.3;
+  const totalArc = endA - startA;
+  const sw = getSweetSpotWidth();
+  const sweetLo = 0.30;
+  const sweetHi = sweetLo + sw;
+
+  // Background arc
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.1)';
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(bx, by, r, startA, endA);
+  ctx.stroke();
+
+  // Zone colors
+  // OK zone (15%–30%): yellow
+  ctx.strokeStyle = 'rgba(255,220,50,0.4)';
+  ctx.beginPath();
+  ctx.arc(bx, by, r, startA + 0.15*totalArc, startA + sweetLo*totalArc);
+  ctx.stroke();
+
+  // Sweet-spot zone: green pulse
+  const sweetPulse = 0.5 + 0.5*Math.sin(Date.now()/150);
+  ctx.strokeStyle = `rgba(60,255,80,${0.5 + sweetPulse*0.3})`;
+  ctx.lineWidth = 8;
+  ctx.beginPath();
+  ctx.arc(bx, by, r, startA + sweetLo*totalArc, startA + sweetHi*totalArc);
+  ctx.stroke();
+  ctx.lineWidth = 6;
+
+  // OK zone after sweet (sweetHi–85%): yellow
+  ctx.strokeStyle = 'rgba(255,220,50,0.4)';
+  ctx.beginPath();
+  ctx.arc(bx, by, r, startA + sweetHi*totalArc, startA + 0.85*totalArc);
+  ctx.stroke();
+
+  // Overpressure zone: red
+  const redFlicker = pressureSpikeActive ? 0.5+0.5*Math.sin(Date.now()/80) : 0.7;
+  ctx.strokeStyle = `rgba(255,60,40,${redFlicker})`;
+  ctx.beginPath();
+  ctx.arc(bx, by, r, startA + 0.85*totalArc, endA);
+  ctx.stroke();
+
+  // Current fill needle
+  const fillEnd = startA + gaugeAngle * totalArc;
+  let fillColor;
+  if (gaugeAngle < 0.15) fillColor = 'rgba(120,180,255,0.9)';
+  else if (gaugeAngle < sweetLo) fillColor = 'rgba(255,220,50,0.9)';
+  else if (gaugeAngle < sweetHi) fillColor = 'rgba(80,255,100,1.0)';
+  else if (gaugeAngle < 0.85) fillColor = 'rgba(255,180,30,0.9)';
+  else fillColor = `rgba(255,${Math.floor(40+Math.sin(Date.now()/60)*30)},40,1)`;
+
+  if (gaugeAngle > 0.01) {
+    ctx.strokeStyle = fillColor;
+    ctx.lineWidth = 4;
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = fillColor;
+    ctx.beginPath();
+    ctx.arc(bx, by, r, startA, fillEnd);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+
+  // Needle tip dot
+  ctx.fillStyle = fillColor;
+  ctx.beginPath();
+  ctx.arc(bx + Math.cos(fillEnd)*r, by + Math.sin(fillEnd)*r, 5, 0, Math.PI*2);
+  ctx.fill();
+
+  // Locked piston indicator
+  if (lockedPiston) {
+    ctx.fillStyle = 'rgba(255,150,0,0.9)';
+    ctx.font = 'bold 12px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('LOCKED', bx, by - r - 12);
+    // Lock countdown arc
+    const lockProgress = 1 - lockTimer/500;
+    ctx.strokeStyle = 'rgba(255,150,0,0.7)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(bx, by, r+10, -Math.PI/2, -Math.PI/2 + lockProgress*Math.PI*2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const t = p.life / p.maxLife;
+    ctx.save();
+    ctx.globalAlpha = t;
+    ctx.fillStyle = p.color;
+    ctx.shadowBlur = 4;
+    ctx.shadowColor = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * t, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawShards() {
+  for (const s of shards) {
+    const t = s.life / s.maxLife;
+    ctx.save();
+    ctx.globalAlpha = t;
+    ctx.translate(s.x, s.y);
+    ctx.rotate(s.rot);
+    ctx.fillStyle = `hsl(${chimneyHue+20},40%,35%)`;
+    ctx.strokeStyle = `hsl(${chimneyHue+30},60%,50%)`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(-s.size/2, -s.size/2);
+    ctx.lineTo(s.size/2, 0);
+    ctx.lineTo(-s.size/2, s.size/2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawHUD() {
+  // Score
+  ctx.save();
+  ctx.font = 'bold 28px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = `hsl(${chimneyHue+60},80%,75%)`;
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = `hsl(${chimneyHue+60},80%,50%)`;
+  ctx.fillText(score, W/2, 40);
+  ctx.shadowBlur = 0;
+
+  // Phase label
+  const pl = getPhaseLabel(phase);
+  if (pl) {
+    ctx.font = '11px monospace';
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.fillText(pl, W/2, 58);
+  }
+
+  // Multiplier
+  if (multiplier > 1) {
+    ctx.font = `bold ${14 + multiplier}px monospace`;
+    ctx.fillStyle = multiplier >= 8 ? '#ff4' : multiplier >= 5 ? '#f90' : '#8f8';
+    ctx.shadowBlur = 6;
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.fillText(`×${multiplier}`, W/2 + 60, 40);
+    ctx.shadowBlur = 0;
+  }
+
+  // Best
+  ctx.font = '11px monospace';
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  ctx.textAlign = 'right';
+  ctx.fillText(`best ${bestScore}`, W - 8, 20);
+
+  // Challenge overlay
+  if (challengeTarget > 0) {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 12px monospace';
+    ctx.fillStyle = score >= challengeTarget ? '#4f4' : '#f84';
+    ctx.fillText(`${score >= challengeTarget ? '✓' : '▶'} Beat ${challengeTarget}`, W/2, H - 14);
+  }
+
+  // Free overshoot indicator
+  if (freeOvershoot > 0) {
+    ctx.textAlign = 'left';
+    ctx.font = '11px monospace';
+    ctx.fillStyle = 'rgba(255,100,50,0.6)';
+    ctx.fillText('⚡ free', 8, 20);
+  }
+
+  // Combo history dots
+  const dotR = 5;
+  const dotSpacing = 13;
+  const dotStartX = W/2 - (comboHistory.length * dotSpacing)/2;
+  for (let i = 0; i < comboHistory.length; i++) {
+    const h = comboHistory[i];
+    ctx.fillStyle = h === 'perfect' ? '#4f4' : h === 'ok' ? '#ff4' : '#f44';
+    ctx.shadowBlur = h === 'perfect' ? 4 : 0;
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.beginPath();
+    ctx.arc(dotStartX + i*dotSpacing, H - 18, dotR, 0, Math.PI*2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  ctx.restore();
+}
+
+// ─── SCREENS ──────────────────────────────────────────────────────────────
+function drawStartScreen() {
+  // Background
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#0a0510');
+  bg.addColorStop(1, '#140a00');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Animated gear decoration
+  const t = Date.now() / 1000;
+  ctx.save();
+  ctx.translate(W/2, H*0.30);
+  ctx.rotate(t * 0.5);
+  ctx.strokeStyle = 'rgba(200,120,40,0.4)';
+  ctx.lineWidth = 3;
+  drawGearShape(0, 0, 60, 10, 46);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(W/2, H*0.30);
+  ctx.rotate(-t * 0.3);
+  ctx.strokeStyle = 'rgba(100,160,220,0.3)';
+  ctx.lineWidth = 2;
+  drawGearShape(0, 0, 35, 7, 26);
+  ctx.stroke();
+  ctx.restore();
+
+  // Steam puffs
+  for (let i = 0; i < 3; i++) {
+    const ox = Math.sin(t*0.7 + i*2.1) * 20;
+    const oy = ((t*30 + i*60) % (H*0.4)) - H*0.2;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, 0.3 - Math.abs(oy)/(H*0.2) * 0.3);
+    ctx.fillStyle = '#aaddff';
+    ctx.beginPath();
+    ctx.arc(W/2 - 80 + i*80 + ox, H*0.30 - 40 + oy, 8, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Title
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 48px monospace';
+  const titleGrad = ctx.createLinearGradient(W/2-120, 0, W/2+120, 0);
+  titleGrad.addColorStop(0, '#f96');
+  titleGrad.addColorStop(0.5, '#ffc');
+  titleGrad.addColorStop(1, '#f96');
+  ctx.fillStyle = titleGrad;
+  ctx.shadowBlur = 20;
+  ctx.shadowColor = '#f60';
+  ctx.fillText('PISTON', W/2, H*0.5);
+  ctx.fillText('LEAP', W/2, H*0.5 + 55);
+  ctx.shadowBlur = 0;
+
+  // Subtitle
+  ctx.font = '14px monospace';
+  ctx.fillStyle = 'rgba(200,180,150,0.7)';
+  ctx.fillText('Time the pressure. Chain the pistons.', W/2, H*0.5 + 85);
+
+  // Challenge target
+  if (challengeTarget > 0) {
+    ctx.fillStyle = '#f84';
+    ctx.font = 'bold 16px monospace';
+    ctx.fillText(`Challenge: Beat piston ${challengeTarget}`, W/2, H*0.5 + 112);
+  }
+
+  // Tap prompt pulse
+  const pulse = 0.6 + 0.4*Math.sin(t*3);
+  ctx.font = 'bold 18px monospace';
+  ctx.fillStyle = `rgba(255,200,100,${pulse})`;
+  ctx.fillText('TAP TO START', W/2, H*0.75);
+
+  // How to play
+  ctx.font = '12px monospace';
+  ctx.fillStyle = 'rgba(180,160,130,0.55)';
+  ctx.fillText('Tap in the GREEN zone for PERFECT', W/2, H*0.83);
+  ctx.fillText('Tap in RED = BLOWOUT', W/2, H*0.83 + 18);
+
+  // Best score
+  if (bestScore > 0) {
+    ctx.font = '13px monospace';
+    ctx.fillStyle = 'rgba(255,200,80,0.6)';
+    ctx.fillText(`Best: ${bestScore} pistons`, W/2, H*0.90);
+  }
+
+  ctx.restore();
+}
+
+function drawGameOverScreen() {
+  // Dim overlay
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.75)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Panel
+  const pw = 300, ph = 340;
+  const px = W/2 - pw/2, py = H/2 - ph/2;
+  const panelGrad = ctx.createLinearGradient(px, py, px, py+ph);
+  panelGrad.addColorStop(0, '#1a0800');
+  panelGrad.addColorStop(1, '#0a0a14');
+  ctx.fillStyle = panelGrad;
+  drawRoundRect(px, py, pw, ph, 12);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(200,100,30,0.5)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+
+  // BLOWOUT header
+  ctx.font = 'bold 26px monospace';
+  ctx.fillStyle = '#f44';
+  ctx.shadowBlur = 10;
+  ctx.shadowColor = '#f00';
+  ctx.fillText('BLOWOUT!', W/2, py + 38);
+  ctx.shadowBlur = 0;
+
+  // Score
+  ctx.font = 'bold 52px monospace';
+  ctx.fillStyle = '#ffcc44';
+  ctx.shadowBlur = 12;
+  ctx.shadowColor = '#f90';
+  ctx.fillText(score, W/2, py + 100);
+  ctx.shadowBlur = 0;
+
+  ctx.font = '13px monospace';
+  ctx.fillStyle = 'rgba(200,180,150,0.6)';
+  ctx.fillText('PISTONS LAUNCHED', W/2, py + 118);
+
+  // Streak
+  ctx.font = 'bold 14px monospace';
+  ctx.fillStyle = '#8f8';
+  ctx.fillText(`Best streak: ${bestStreak} PERFECT`, W/2, py + 145);
+
+  // Phase reached
+  ctx.font = '12px monospace';
+  ctx.fillStyle = 'rgba(200,180,150,0.55)';
+  ctx.fillText(`Phase ${phase}: ${getPhaseLabel(phase)}`, W/2, py + 165);
+
+  // Daily / All-time
+  ctx.font = '12px monospace';
+  ctx.fillStyle = 'rgba(180,200,255,0.5)';
+  ctx.fillText(`Today: ${dailyBest}  |  All-time: ${bestScore}`, W/2, py + 185);
+
+  // Combo history dots
+  const dotR = 5, dotSpacing = 13;
+  const dotStartX = W/2 - (comboHistory.length * dotSpacing)/2;
+  ctx.font = '10px monospace';
+  ctx.fillStyle = 'rgba(180,160,130,0.4)';
+  ctx.fillText('LAST 10 PISTONS', W/2, py + 207);
+  for (let i = 0; i < comboHistory.length; i++) {
+    const h = comboHistory[i];
+    ctx.fillStyle = h === 'perfect' ? '#4f4' : h === 'ok' ? '#ff4' : '#f44';
+    ctx.shadowBlur = h === 'perfect' ? 4 : 0;
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.beginPath();
+    ctx.arc(dotStartX + i*dotSpacing, py + 218, dotR, 0, Math.PI*2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  // New best badge
+  if (score === bestScore && score > 0) {
+    ctx.font = 'bold 13px monospace';
+    ctx.fillStyle = '#ff4';
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = '#ff4';
+    ctx.fillText('★ NEW BEST! ★', W/2, py + 240);
+    ctx.shadowBlur = 0;
+  }
+
+  // Share + Retry buttons
+  const pulse = 0.7 + 0.3*Math.sin(Date.now()/500);
+  ctx.font = `bold 18px monospace`;
+  ctx.fillStyle = `rgba(255,200,100,${pulse})`;
+  ctx.fillText('TAP TO RETRY', W/2, py + 270);
+
+  ctx.font = '12px monospace';
+  ctx.fillStyle = 'rgba(100,180,255,0.7)';
+  ctx.fillText('[ SHARE SCORE ]', W/2, py + 298);
+
+  ctx.restore();
+}
+
+// Share button hit test
+function checkShareClick(tx, ty) {
+  if (state !== 'gameover') return false;
+  const pw = 300, ph = 340;
+  const px = W/2 - pw/2, py = H/2 - ph/2;
+  const sx = W/2, sy = py + 298;
+  return Math.abs(tx - sx) < 80 && Math.abs(ty - sy) < 16;
+}
+
+function shareScore() {
+  const shareText = `I launched ${score} pistons in PISTON LEAP — ${bestStreak} perfects in a row. Can you beat it?`;
+  const shareUrl = `${location.origin}${location.pathname}?target=${score}`;
+  if (navigator.share) {
+    navigator.share({ title: 'Piston Leap', text: shareText, url: shareUrl })
+      .catch(() => navigator.clipboard && navigator.clipboard.writeText(`${shareText} ${shareUrl}`));
+  } else if (navigator.clipboard) {
+    navigator.clipboard.writeText(`${shareText} ${shareUrl}`);
+  }
+}
+
+// ─── GAME LOOP ────────────────────────────────────────────────────────────
+function loop(ts) {
+  const dt = Math.min(ts - lastTime, 50); // cap dt at 50ms
+  lastTime = ts;
+
+  update(dt);
+  draw();
+
+  if (state === 'start') drawStartScreen();
+  else if (state === 'gameover') {
+    draw(); // draw gameplay frozen
+    drawGameOverScreen();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// Draw start screen over initial empty canvas
+function firstDraw(ts) {
+  lastTime = ts;
+  draw();
+  drawStartScreen();
+  requestAnimationFrame(loop);
+}
+
+// ─── INPUT ────────────────────────────────────────────────────────────────
+function handleInput(x, y) {
+  if (state === 'start') {
+    state = 'playing';
+    initGame();
+    return;
+  }
+  if (state === 'gameover') {
+    if (checkShareClick(x, y)) {
+      shareScore();
+      return;
+    }
+    state = 'playing';
+    initGame();
+    return;
+  }
+  if (state === 'playing') {
+    firePiston();
+  }
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (W / rect.width);
+  const y = (e.clientY - rect.top) * (H / rect.height);
+  handleInput(x, y);
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    handleInput(W/2, H/2);
+  }
+});
+
+// ─── START ────────────────────────────────────────────────────────────────
+requestAnimationFrame(firstDraw);
+
+})();
+</script>
+</body>
+</html>
